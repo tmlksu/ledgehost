@@ -185,6 +185,18 @@ func send(_ channel: Channel, kind: StreamMessageKind, payload: Data) {
     channel.writeAndFlush(buf, promise: nil)
 }
 
+/// kind 14 observability: point size, hotspot, PNG byte count and a
+/// short content hash (FNV-1a of the blob) so shape changes are
+/// distinguishable headlessly without decoding the PNG.
+func printCursorShape(_ payload: Data) {
+    guard let (hotspot, size, png) = CursorShapeBlob.decode(payload) else {
+        print("probe: undecodable kind 14 — ignored"); return
+    }
+    var hash: UInt64 = 1469598103934665603
+    for b in png { hash ^= UInt64(b); hash &*= 1099511628211 }
+    print("probe: cursor \(String(format: "%.0f", size.width))x\(String(format: "%.0f", size.height)) hot=\(String(format: "%.0f", hotspot.x)),\(String(format: "%.0f", hotspot.y)) png=\(png.count)B hash=\(String(format: "%08x", hash & 0xFFFFFFFF))")
+}
+
 let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
 defer { try? group.syncShutdownGracefully() }
 
@@ -276,6 +288,7 @@ if args.mode == "pair" {
     var list: WindowList?
     collector.onMessage = { kind, payload, _ts in
         if kind == .windowList { list = Wire.decode(WindowList.self, from: payload) }
+        if kind == .cursorShape { printCursorShape(payload) }
     }
     let channel = try connect(alpn: "sill/1", hostBox: hostBox, collector: collector)
     guard waitFor(5, until: { hostBox.fingerprint != nil }),
@@ -358,6 +371,9 @@ if args.mode == "pair" {
                 print("probe: undecodable kind 26 — ignored"); return
             }
             print("probe: pointer inside=\(ptr.inside ?? false) x=\(ptr.x.map { String(format: "%.4f", $0) } ?? "-") y=\(ptr.y.map { String(format: "%.4f", $0) } ?? "-") seen=\(ptr.seen ?? 0)")
+        case .cursorShape:
+            printCursorShape(payload)
+            try? payload.write(to: outDir.appendingPathComponent("cursor.bin"))
         default: break
         }
     }
@@ -481,6 +497,7 @@ if args.mode == "pair" {
         if kind == .macPointer, let ptr = Wire.decode(MacPointer.self, from: payload) {
             print("probe: pointer inside=\(ptr.inside ?? false) x=\(ptr.x.map { String(format: "%.4f", $0) } ?? "-") y=\(ptr.y.map { String(format: "%.4f", $0) } ?? "-") seen=\(ptr.seen ?? 0)")
         }
+        if kind == .cursorShape { printCursorShape(payload) }
     }
     let channel = try connect(alpn: "sill/1", hostBox: hostBox, collector: collector)
     guard waitFor(5, until: { hostBox.fingerprint != nil }),

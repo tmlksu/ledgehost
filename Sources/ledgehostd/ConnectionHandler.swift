@@ -60,11 +60,6 @@ struct InputGate {
     var wantedFPS = 60
 }
 
-/// A small arrow PNG for the one static cursorShape (kind 14) sent on
-/// selectSource (decision 5; whether the client can draw a usable
-/// pointer from it is observed in P1-M3).
-let cursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAVUlEQVR4nKXQ2woAIAgD0P3/Ty96KLpoOR0EPayDBgBEMawi7KkgHMkiXJNBeEZFLkBFTEBBXCAKfYEf5BWt857gvEf2n8DyQP9EoyghXiG1TmS6LQ15ZQEO0cXuMgAAAABJRU5ErkJggg==")!
-
 // MARK: - Connection state machine
 
 final class ConnectionHandler: ChannelInboundHandler {
@@ -393,6 +388,13 @@ final class ConnectionHandler: ChannelInboundHandler {
         send(kind: .macPointer, payload: Wire.encode(ptr))
     }
 
+    /// kind 14: the cursor-shape blob as PointerTracker encoded it —
+    /// broadcast on change and delivered on view-start.
+    func cursorShape(_ blob: Data) {
+        guard source != nil else { return }
+        send(kind: .cursorShape, payload: blob)
+    }
+
     /// The screen rectangle the injector's input fractions map onto
     /// (input op 9): the watched window's current rect, or the root
     /// rect for the desktop source.
@@ -433,10 +435,7 @@ final class ConnectionHandler: ChannelInboundHandler {
             try? channel?.setOption(ChannelOptions.writeBufferWaterMark,
                                     value: .init(low: MediaService.highWaterBytes / 2,
                                                  high: MediaService.highWaterBytes))
-            send(context: context, kind: .cursorShape,
-                 payload: CursorShapeBlob.encode(hotspot: CGPoint(x: 0, y: 0),
-                                                 size: CGSize(width: 16, height: 16),
-                                                 png: cursorPNG))
+            pointer.deliverCursor(to: self)
             if let sets = media.setsPayload(s) {
                 send(context: context, kind: .parameterSets, payload: sets,
                      keyframe: true)
