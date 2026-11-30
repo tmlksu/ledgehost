@@ -43,4 +43,13 @@
  * op records). */
 #define LH_REC_MAX           (LH_CLIP_MAX + 1)
 
+/* ---- xquery -> daemon, pointer-mode text lines ---- */
+/* Cursor shape record: "csr <serial> <xhot> <yhot> <w> <h> <base64>".
+ * A cursor image larger than LH_CURSOR_MAX_SIDE on either axis is
+ * dropped helper-side; == IPCLimits.cursorMaxSide. The longest valid
+ * csr line is the base64 of MAX_SIDE^2 premultiplied-ARGB pixels plus
+ * fields: ~1.4 MB — == IPCLimits.cursorLineMax. */
+#define LH_CURSOR_MAX_SIDE   512
+#define LH_CURSOR_LINE_MAX   (LH_CURSOR_MAX_SIDE * LH_CURSOR_MAX_SIDE * 4 / 3 * 4 + 64)
+
 #endif /* LEDGEHOST_IPC_H */

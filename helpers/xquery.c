@@ -39,6 +39,39 @@
 #include <sys/select.h>
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
+#include <stdint.h>
+
+/* XFixes 4.0 cursor-image notify, ABI declared directly — same pattern
+ * as ledgehost-input.c's selection notify, so this file stays
+ * header-lean. libXfixes.so.3 is linked by soname. */
+extern int XFixesQueryExtension(Display *, int *, int *);
+extern void XFixesSelectCursorInput(Display *, Window, unsigned long);
+typedef struct {
+    short           x, y;
+    unsigned short  width, height;
+    unsigned short  xhot, yhot;
+    unsigned long   cursor_serial;
+    unsigned long  *pixels;
+    Atom            atom;           /* XFixes >= 2 */
+    const char     *name;           /* XFixes >= 2 */
+} XFixesCursorImage;
+extern XFixesCursorImage *XFixesGetCursorImage(Display *);
+typedef struct {
+    int             type;
+    unsigned long   serial;
+    int             send_event;
+    Display        *display;
+    Window          window;
+    int             subtype;
+    unsigned long   cursor_serial;
+    Time            timestamp;
+    Atom            cursor_name;
+} XFixesCursorNotifyEvent;
+#define XFixesCursorNotify             1   /* event offset from the XFixes base */
+#define XFixesDisplayCursorNotify      0   /* subtype within cursor notify */
+#define XFixesDisplayCursorNotifyMask  (1L << 0)
+#include "ledgehost-ipc.h"     /* LH_CURSOR_MAX_SIDE */
+#define XQUERY_CURSOR_MAX_SIDE LH_CURSOR_MAX_SIDE
 
 static Display *d;
 static Atom a_clip, a_utf8, a_targets, a_text_utf8, a_prop;
@@ -335,10 +368,78 @@ static int watch_windows(Window root)
     }
 }
 
+/* cursor shape for kind 14: on XFixes DisplayCursorNotify events the
+ * current image is fetched once per poll tick (bursts collapse to the
+ * latest image, and the ~30 Hz tick keeps emissions ≥33 ms apart) and
+ * printed as "csr <serial> <xhot> <yhot> <w> <h> <base64>" where the
+ * payload is the pixels packed little-endian 0xAARRGGBB (premultiplied,
+ * as XFixes reports them; the daemon un-premultiplies for PNG). A
+ * signature dedup — (w,h,xhot,yhot) plus an FNV-1a of the pixels —
+ * keeps re-sets of an identical image off the wire even when the
+ * server serial moves. */
+static unsigned long last_csr_hash;
+static int last_csr_w, last_csr_h, last_csr_xh, last_csr_yh;
+static int last_csr_set;
+
+static void emit_cursor(void)
+{
+    XFixesCursorImage *ci = XFixesGetCursorImage(d);
+    if (!ci) return;
+    int w = ci->width, h = ci->height;
+    if (w < 1 || h < 1 || w > XQUERY_CURSOR_MAX_SIDE || h > XQUERY_CURSOR_MAX_SIDE) {
+        XFree(ci); return;
+    }
+    int xh = ci->xhot, yh = ci->yhot;
+    unsigned long serial = ci->cursor_serial;
+    size_t n = (size_t)w * (size_t)h;
+    unsigned char *packed = malloc(n * 4);
+    if (!packed) { XFree(ci); return; }
+    unsigned long hash = 1469598103934665603UL;
+    for (size_t i = 0; i < n; i++) {
+        unsigned long px = ci->pixels[i] & 0xFFFFFFFFUL;
+        packed[i * 4 + 0] = (unsigned char)(px);         /* B */
+        packed[i * 4 + 1] = (unsigned char)(px >> 8);    /* G */
+        packed[i * 4 + 2] = (unsigned char)(px >> 16);   /* R */
+        packed[i * 4 + 3] = (unsigned char)(px >> 24);   /* A */
+        for (int k = 0; k < 4; k++) {
+            hash ^= packed[i * 4 + k];
+            hash *= 1099511628211UL;
+        }
+    }
+    XFree(ci);
+    if (last_csr_set && hash == last_csr_hash && w == last_csr_w
+        && h == last_csr_h && xh == last_csr_xh && yh == last_csr_yh) {
+        free(packed); return;
+    }
+    last_csr_set = 1; last_csr_hash = hash;
+    last_csr_w = w; last_csr_h = h;
+    last_csr_xh = xh; last_csr_yh = yh;
+    printf("csr %lu %d %d %d %d ", serial, xh, yh, w, h);
+    static const char b64[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t bytes = n * 4;
+    for (size_t i = 0; i < bytes; i += 3) {
+        unsigned v = packed[i] << 16;
+        int rem = (int)(bytes - i);
+        if (rem > 1) v |= packed[i + 1] << 8;
+        if (rem > 2) v |= packed[i + 2];
+        putchar(b64[(v >> 18) & 63]);
+        putchar(b64[(v >> 12) & 63]);
+        putchar(rem > 1 ? b64[(v >> 6) & 63] : '=');
+        putchar(rem > 2 ? b64[v & 63] : '=');
+    }
+    putchar('\n');
+    fflush(stdout);
+    free(packed);
+}
+
 /* pointer: "root <w> <h>" once, then "ptr <x> <y>" each time the
  * pointer moves, polled at ~30 Hz (root coordinates); "ptr -1 -1"
- * when the pointer leaves the screen entirely. stdin EOF exits —
- * the daemon holds the pipe open. */
+ * when the pointer leaves the screen entirely. Cursor shapes ride the
+ * same poll: XFixes cursor-notify events drain into emit_cursor(), and
+ * the current shape is emitted once at startup so a new daemon has a
+ * blob before the first change. stdin EOF exits — the daemon holds
+ * the pipe open. */
 static int watch_pointer(Window root)
 {
     Window rr, cw; int rx, ry, wx, wy; unsigned mask;
@@ -346,6 +447,11 @@ static int watch_pointer(Window root)
     {   Window r; int x, y; unsigned w, h, bw, dep;
         XGetGeometry(d, root, &r, &x, &y, &w, &h, &bw, &dep);
         printf("root %u %u\n", w, h); fflush(stdout);
+    }
+    int xfixes_ev = -1, xerr = -1;
+    if (XFixesQueryExtension(d, &xfixes_ev, &xerr)) {
+        XFixesSelectCursorInput(d, root, XFixesDisplayCursorNotifyMask);
+        emit_cursor();      /* the shape as it stands now */
     }
     int xfd = ConnectionNumber(d);
     for (;;) {
@@ -357,7 +463,15 @@ static int watch_pointer(Window root)
             char b[64];
             if (read(0, b, sizeof b) <= 0) return 0;   /* daemon gone */
         }
-        while (XPending(d)) { XEvent ev; XNextEvent(d, &ev); }
+        int cursor_dirty = 0;
+        while (XPending(d)) {
+            XEvent ev; XNextEvent(d, &ev);
+            if (xfixes_ev >= 0 && ev.type == xfixes_ev + XFixesCursorNotify) {
+                XFixesCursorNotifyEvent *ce = (XFixesCursorNotifyEvent *)&ev;
+                if (ce->subtype == XFixesDisplayCursorNotify) cursor_dirty = 1;
+            }
+        }
+        if (cursor_dirty) emit_cursor();
         if (!XQueryPointer(d, root, &rr, &cw, &rx, &ry, &wx, &wy, &mask)) {
             if (!loff) { puts("ptr -1 -1"); fflush(stdout); loff = 1; }
             lx = ly = -1;

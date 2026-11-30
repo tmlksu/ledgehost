@@ -48,7 +48,7 @@ $(BIN)/ledgehost-input: helpers/ledgehost-input.c $(GEN)/keymap.h | $(BIN)
 	$(CC) $(CFLAGS) -Ihelpers -I$(DEVPREFIX)/usr/include -o $@ $< $(X11_LIBS) -lX11
 
 $(BIN)/xquery: helpers/xquery.c | $(BIN)
-	$(CC) $(CFLAGS) -o $@ $< -lX11
+	$(CC) $(CFLAGS) -o $@ $< -l:libXfixes.so.3 -lX11
 
 $(BIN)/ledgehost-bar: helpers/ledgehost-bar.c | $(BIN)
 	$(CC) $(CFLAGS) -o $@ $< -lX11
