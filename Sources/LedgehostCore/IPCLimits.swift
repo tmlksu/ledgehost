@@ -28,4 +28,12 @@ public enum IPCLimits {
     /// maximal clipboard text). A len of 0 or above this is fatal
     /// framing desync on the C side
     public static let inputRecordMax = clipboardTextMax + 1
+
+    // ---- xquery -> daemon, pointer-mode text lines ----
+    /// LH_CURSOR_MAX_SIDE — a cursor image beyond this on either axis
+    /// is dropped helper-side and rejected daemon-side.
+    public static let cursorMaxSide = 512
+    /// LH_CURSOR_LINE_MAX — the longest valid "csr" line: base64 of a
+    /// maximal image's premultiplied pixels plus its fields.
+    public static let cursorLineMax = cursorMaxSide * cursorMaxSide * 4 / 3 * 4 + 64
 }

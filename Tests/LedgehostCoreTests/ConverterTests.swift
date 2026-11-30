@@ -286,5 +286,7 @@ final class IPCLimitsTests: XCTestCase {
         XCTAssertEqual(IPCLimits.clipboardTextMax, Clipboard.maxTextBytes)
         XCTAssertEqual(IPCLimits.inputRecordMax, 256 * 1024 + 1)
         XCTAssertEqual(InputRecord.maxRecordBytes, IPCLimits.inputRecordMax)
+        XCTAssertEqual(IPCLimits.cursorMaxSide, 512)
+        XCTAssertEqual(IPCLimits.cursorLineMax, 512 * 512 * 4 / 3 * 4 + 64)
     }
 }
