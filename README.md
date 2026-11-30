@@ -23,6 +23,9 @@ Implemented and running:
 - Host pointer position (kind 26): watching sessions get the pointer
   as a fraction of their source's frame, on change only, suppressed
   for the session currently driving it
+- Host cursor shape (kind 14): the X cursor image via XFixes, sent on
+  view start and broadcast on change (content dedup, ~30 Hz coalesce),
+  so hover feedback (I-beam, resize arrows) tracks the real cursor
 - Remote access: a second listener plus a signed kind-18 MacInfo that
   advertises one configured address (e.g. a VPN/WARP route)
 

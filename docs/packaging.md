@@ -10,13 +10,21 @@ and installs everything for the current user. No root, no sudo.
 | `$HOME/.local/lib/ledgehost/ledgehostd` | the daemon (release build) |
 | `$HOME/.local/lib/ledgehost/ledgehost-media` | GStreamer capture/encode helper |
 | `$HOME/.local/lib/ledgehost/ledgehost-input` | XTest input + clipboard helper |
+| `$HOME/.local/lib/ledgehost/xquery` | X11 query/watch helper (windows, pointer position, cursor shape) |
 | `~/.config/systemd/user/ledgehost.service` | the unit (`deploy/ledgehost.service`) |
 | `~/.config/systemd/user/ledgehost.service.d/site.conf` | site drop-in: `DISPLAY`, `XAUTHORITY` |
 
 The binaries install atomically (copy to a temp name in the same
 directory, then `mv`), so a running service never sees a half-written
 file. ledgehostd finds the helpers next to its own binary — keep all
-three in one directory.
+four in one directory.
+
+Runtime library notes: `xquery` links `libXfixes.so.3` (for
+XFixesGetCursorImage/cursor-notify, the kind-14 path) in addition to
+libX11 — the same soname `ledgehost-input` already requires, so no
+new package appears in practice. The kind-14 PNG is written by a
+minimal encoder inside the daemon itself, so libpng/zlib are *not*
+dependencies.
 
 The unit itself carries no site-specific lines. The drop-in sets:
 

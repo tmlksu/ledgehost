@@ -167,6 +167,10 @@ a daemon-side queue in front of NIO's unbounded outbound buffer.
    daemon sends one static default cursorShape (kind 14) on
    selectSource — whether the client draws a usable pointer
    with only that is observed in P1-M3.
+   (Superseded: kind 26 landed in the post-B1 batch, and kind 14
+   now carries the real cursor image — XFixes cursor-notify →
+   XFixesGetCursorImage in xquery's pointer mode, deduped by
+   content signature and PNG-encoded daemon-side.)
 6. The source rectangle is defined once — the primary RandR
    output's CRTC rectangle (the root window when single-head) —
    and shared by capture and input mapping:
