@@ -274,17 +274,80 @@ static void usage(void)
           "  --bitrate BPS  bits per second, default 15000000\n"
           "  --convert cpu|gpu  cpu = videoconvert (primary), gpu = vapostproc\n"
           "  --pattern N    videotestsrc pattern (test source)\n"
-          "  --frames N     exit after N access units (fixture capture)\n",
+          "  --frames N     exit after N access units (fixture capture)\n"
+          "  --encoder NAME force encoder element (default: first of\n"
+          "                 msdkh265enc, vah265enc that exists)\n"
+          "  --key-int-max N  keyframe interval in frames (default: auto\n"
+          "                 — msdk 300, va = fps (~1 s))\n",
           stderr);
     exit(64);
+}
+
+/* Encoder selection: msdkh265enc is the measured primary (Intel
+ * MSDK); vah265enc is the AMD path (Mesa radeonsi / VCN). A single
+ * binary serves both — at startup we probe the registry in priority
+ * order and use the first element that exists, so no host needs a
+ * build-time switch. --encoder NAME (or LH_MEDIA_ENCODER) forces one,
+ * which the IDR verification uses to exercise vah265enc on a host that
+ * also has msdk. The chosen element is logged to stderr.
+ *
+ * Property read-through (msdk -> va), confirmed by gst-inspect:
+ *   gop-size=300      -> key-int-max=300  (va has no gop-size; same
+ *                        5 s keyframe safety net / GOP length)
+ *   rate-control=cbr  -> rate-control=cbr (both: cbr)
+ *   bitrate=<kbps>    -> bitrate=<kbps>   (both in kbps)
+ *   b-frames=0        -> b-frames=0       (explicit; see below)
+ *   b-pyramid=false   -> b-pyramid=false  (both have it)
+ *   b-adapt=off       -> (dropped)        (msdk-only; va has no b-adapt)
+ */
+static const char *const ENCODER_PREFS[] = { "msdkh265enc", "vah265enc" };
+
+static const char *pick_encoder(const char *forced)
+{
+    if (forced) {
+        GstElementFactory *f = gst_element_factory_find(forced);
+        if (!f) {
+            fprintf(stderr, "media: forced encoder '%s' not found\n", forced);
+            return NULL;
+        }
+        gst_object_unref(f);
+        return forced;
+    }
+    for (size_t i = 0; i < G_N_ELEMENTS(ENCODER_PREFS); i++) {
+        GstElementFactory *f = gst_element_factory_find(ENCODER_PREFS[i]);
+        if (f) {
+            gst_object_unref(f);
+            return ENCODER_PREFS[i];
+        }
+    }
+    return NULL;
+}
+
+/* Build the encoder clause for the chosen element. bitrate is kbps for
+ * both. Returns 0 on an element we have no clause for. */
+static int encoder_clause(const char *enc, guint kbps, guint gop,
+                          char *out, size_t cap)
+{
+    if (!strcmp(enc, "msdkh265enc"))
+        return snprintf(out, cap,
+            "msdkh265enc name=enc rate-control=cbr bitrate=%u gop-size=%u "
+            "b-frames=0 b-pyramid=false b-adapt=off", kbps, gop) < (int)cap;
+    if (!strcmp(enc, "vah265enc"))
+        return snprintf(out, cap,
+            "vah265enc name=enc rate-control=cbr bitrate=%u key-int-max=%u "
+            "b-frames=0 b-pyramid=false", kbps, gop) < (int)cap;
+    return 0;
 }
 
 int main(int argc, char **argv)
 {
     const char *source = NULL, *convert = "cpu";
+    const char *forced_enc = getenv("LH_MEDIA_ENCODER");
     int x = -1, y = -1, w = 0, h = 0, fps = 60, pattern = 18;
     unsigned long xid = 0;
     long long bitrate = 15000000;
+    int gop = 0;     /* keyframe interval in frames; 0 = auto per encoder
+                      * (msdk: 300; va: 1 s = fps, see below) */
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -300,12 +363,14 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--xid")) xid = strtoul(ARG(), NULL, 0);
         else if (!strcmp(a, "--pattern")) pattern = atoi(ARG());
         else if (!strcmp(a, "--frames")) want_frames = atoll(ARG());
+        else if (!strcmp(a, "--encoder")) forced_enc = ARG();
+        else if (!strcmp(a, "--key-int-max")) gop = atoi(ARG());
         else usage();
         #undef ARG
     }
     if (!source || (strcmp(source, "x11") && strcmp(source, "test")))
         usage();
-    if (fps < 1 || fps > 240 || bitrate <= 0 || w < 0 || h < 0)
+    if (fps < 1 || fps > 240 || bitrate <= 0 || w < 0 || h < 0 || gop < 0)
         usage();
 
     /* A dead parent must never leave a capturing pipeline behind. */
@@ -316,13 +381,25 @@ int main(int argc, char **argv)
 
     gst_init(NULL, NULL);
 
-    /* encoder: msdkh265enc. vah265lpenc (the planned element) cannot
-     * insert a mid-stream IDR on this iGPU — its force-key-unit path
-     * "promotes P to I" (gstvah265enc.c), producing a non-IDR I-slice a
-     * joining decoder cannot start from. msdkh265enc answers the same
-     * request with a real IDR (NAL 19 + in-band sets), verified P1-M1.
-     * gop-size=300 is the same 5 s safety net; msdk's VBV knob is
-     * max-vbv-bitrate (a rate, not a size) and is left at auto.
+    /* encoder: msdkh265enc on Intel, vah265enc on AMD,
+     * chosen at runtime by pick_encoder(). History: vah265lpenc (the
+     * low-power VA element) could not insert a mid-stream IDR on the
+     * Intel iGPU — its force-key-unit path "promotes P to I"
+     * (gstvah265enc.c), producing a non-IDR I-slice a joining decoder
+     * cannot start from, which is why msdkh265enc became the Intel
+     * path. vah265enc shares that VA code family and was re-verified
+     * by NAL analysis (Phase D-2): on both Intel and AMD its
+     * force-key-unit response is a non-IDR I-slice (NAL TRAIL_R, params
+     * re-sent but no IDR) — the promotion bug, confirmed. Its
+     * *periodic* GOP boundary, however, IS a real IDR (NAL 19/20 +
+     * VPS/SPS/PPS), measured. The daemon's join path already resumes
+     * only on a true IDR (AnnexBConverter.isIDR == NAL 19/20), so the
+     * broken on-demand IDR never corrupts a stream; it only delays a
+     * join to the next periodic IDR. We therefore keep the GOP short on
+     * the VA path (resolved below):
+     *   msdk (Intel): gop-size=300   (unchanged; on-demand IDR works)
+     *   va   (AMD):   key-int-max=fps (~1 s) so join-wait <= one GOP
+     * An explicit --key-int-max overrides both.
      * b-frames=0: with B-frames the wire order is DECODE order, so
      * presentation timestamps jitter ±a few frames and the client
      * shows backward steps on fast motion (measured: ~50% of AU
@@ -330,6 +407,24 @@ int main(int argc, char **argv)
      * order IS presentation order — monotonic by construction, and
      * one reorder-depth of encode latency disappears too. */
     guint kbps = (guint)(bitrate / 1000);
+    const char *enc_name = pick_encoder(forced_enc);
+    if (!enc_name) {
+        fprintf(stderr, "media: no usable H265 encoder "
+                "(tried msdkh265enc, vah265enc)\n");
+        return 2;
+    }
+    /* Resolve auto GOP per encoder: va wants ~1 s (join-wait bound),
+     * msdk keeps its historical 300-frame interval. */
+    if (gop == 0)
+        gop = (strcmp(enc_name, "vah265enc") == 0) ? fps : 300;
+    char enc_clause[256];
+    if (!encoder_clause(enc_name, kbps, (guint)gop, enc_clause, sizeof enc_clause)) {
+        fprintf(stderr, "media: no pipeline clause for encoder '%s'\n",
+                enc_name);
+        return 2;
+    }
+    fprintf(stderr, "media: encoder = %s, key-int-max/gop = %d frames\n",
+            enc_name, gop);
     char pipe_str[2048];
     if (!strcmp(source, "x11")) {
         char rect[128] = "";
@@ -348,11 +443,10 @@ int main(int argc, char **argv)
             "ximagesrc name=src use-damage=false show-pointer=false%s "
             "! video/x-raw,framerate=%d/1 ! %s "
             "! queue leaky=downstream max-size-buffers=1 "
-            "! msdkh265enc name=enc rate-control=cbr bitrate=%u gop-size=300 "
-            "b-frames=0 b-pyramid=false b-adapt=off "
+            "! %s "
             "! h265parse ! video/x-h265,stream-format=byte-stream,alignment=au "
             "! appsink name=sink emit-signals=true max-buffers=8 sync=false",
-            rect, fps, conv, kbps);
+            rect, fps, conv, enc_clause);
     } else {
         if (w <= 0) w = 640;
         if (h <= 0) h = 480;
@@ -361,11 +455,10 @@ int main(int argc, char **argv)
             "! video/x-raw,framerate=%d/1,width=%d,height=%d "
             "! videoconvert ! video/x-raw,format=NV12 "
             "! queue leaky=downstream max-size-buffers=1 "
-            "! msdkh265enc name=enc rate-control=cbr bitrate=%u gop-size=300 "
-            "b-frames=0 b-pyramid=false b-adapt=off "
+            "! %s "
             "! h265parse ! video/x-h265,stream-format=byte-stream,alignment=au "
             "! appsink name=sink emit-signals=true max-buffers=8 sync=false",
-            pattern, fps, w, h, kbps);
+            pattern, fps, w, h, enc_clause);
     }
 
     GError *err = NULL;
